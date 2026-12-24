@@ -37,6 +37,7 @@ import * as XLSX from "xlsx";
 import {
   FormEvent,
   Fragment,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -62,6 +63,8 @@ import {
   deleteCustomerRecord,
   loadCustomerAnalyticsTransactions,
   loadLedgerSnapshot,
+  loadSessionTransactions,
+  loadTransactionsByDateRange,
   type CustomerAnalyticsTransaction,
   type CustomerDirectoryEntry,
   updateCustomerRecord,
@@ -80,7 +83,54 @@ type IconComponent = typeof Activity;
 type AdminAction = "reopen" | "date";
 type CustomerReportRange = "today" | "month" | "all" | "custom";
 type CommissionReportRange = "today" | "single" | "range";
+type DateRange = { start: string; end: string };
 const ADMIN_PASSWORD = "admin";
+
+function isDateRangeCovered(
+  ranges: DateRange[],
+  start: string,
+  end: string,
+): boolean {
+  if (!start || !end || start > end) return true;
+  return ranges.some((range) => range.start <= start && range.end >= end);
+}
+
+function addCoveredRange(
+  ranges: DateRange[],
+  start: string,
+  end: string,
+): DateRange[] {
+  if (!start || !end || start > end) return ranges;
+  const sorted = [...ranges, { start, end }].sort((a, b) =>
+    a.start.localeCompare(b.start),
+  );
+  const merged: DateRange[] = [];
+  for (const range of sorted) {
+    const last = merged[merged.length - 1];
+    if (!last || range.start > last.end) {
+      merged.push({ ...range });
+    } else if (range.end > last.end) {
+      last.end = range.end;
+    }
+  }
+  return merged;
+}
+
+function mergeTransactions(
+  existing: LedgerTransaction[],
+  incoming: LedgerTransaction[],
+): LedgerTransaction[] {
+  if (!incoming.length) return existing;
+  const byId = new Map(existing.map((transaction) => [transaction.id, transaction]));
+  let changed = false;
+  for (const transaction of incoming) {
+    if (!byId.has(transaction.id)) {
+      byId.set(transaction.id, transaction);
+      changed = true;
+    }
+  }
+  return changed ? Array.from(byId.values()) : existing;
+}
 
 function customerPhoneKey(phone: string) {
   return phone.replace(/\D/g, "").replace(/^0+/, "");
@@ -507,7 +557,10 @@ export default function Home() {
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, session) => {
-      setUser(session?.user ?? null);
+      const nextUser = session?.user ?? null;
+      setUser((current) =>
+        current?.id === nextUser?.id ? current : nextUser,
+      );
       setAuthLoading(false);
       setAuthError("");
     });
@@ -520,7 +573,10 @@ export default function Home() {
           console.error("Could not restore the Supabase auth session.", error);
           setAuthError(error.message);
         } else {
-          setUser(data.session?.user ?? null);
+          const nextUser = data.session?.user ?? null;
+          setUser((current) =>
+            current?.id === nextUser?.id ? current : nextUser,
+          );
         }
         setAuthLoading(false);
       })
@@ -852,11 +908,17 @@ function LedgerDashboard({
       document.removeEventListener("pointerdown", handleOutsidePointerDown);
   }, []);
 
+  const initialDateRef = useRef(activeDate);
+  const coveredRangesRef = useRef<DateRange[]>([]);
+  const inFlightRangesRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
     let cancelled = false;
-    void loadLedgerSnapshot(user)
+    const sessionDate = initialDateRef.current;
+    void loadLedgerSnapshot(user, sessionDate)
       .then((snapshot) => {
         if (cancelled) return;
+        coveredRangesRef.current = [{ start: sessionDate, end: sessionDate }];
         setLedger(snapshot.ledger);
         setCustomerDirectory(uniqueCustomerEntries(snapshot.customers));
         setHydrated(true);
@@ -875,6 +937,46 @@ function LedgerDashboard({
       cancelled = true;
     };
   }, [user]);
+
+  const ensureDateRangeLoaded = useCallback(
+    async (start: string, end: string) => {
+      if (!start || !end || start > end) return;
+      if (isDateRangeCovered(coveredRangesRef.current, start, end)) return;
+      const rangeKey = `${start}:${end}`;
+      if (inFlightRangesRef.current.has(rangeKey)) return;
+      inFlightRangesRef.current.add(rangeKey);
+      try {
+        const fetched =
+          start === end
+            ? await loadSessionTransactions(user, start)
+            : await loadTransactionsByDateRange(user, start, end);
+        coveredRangesRef.current = addCoveredRange(
+          coveredRangesRef.current,
+          start,
+          end,
+        );
+        setLedger((current) => {
+          const merged = mergeTransactions(current.transactions, fetched);
+          return merged === current.transactions
+            ? current
+            : { ...current, transactions: merged };
+        });
+      } catch (error) {
+        console.error(
+          `Could not load transactions for ${start} to ${end}.`,
+          error,
+        );
+      } finally {
+        inFlightRangesRef.current.delete(rangeKey);
+      }
+    },
+    [user],
+  );
+
+  useEffect(() => {
+    if (!hydrated) return;
+    void ensureDateRangeLoaded(activeDate, activeDate);
+  }, [activeDate, ensureDateRangeLoaded, hydrated]);
 
   const todaySession =
     ledger.sessions.find((session) => session.date === activeDate) ?? null;
@@ -1265,6 +1367,31 @@ function LedgerDashboard({
       endDate,
     };
   }, [customerReportFrom, customerReportRange, customerReportTo, today]);
+  useEffect(() => {
+    if (!hydrated || activeTab !== "reports") return;
+    if (dateFrom && dateTo && dateFrom <= dateTo) {
+      void ensureDateRangeLoaded(dateFrom, dateTo);
+    }
+    if (
+      commissionReportDates.start &&
+      commissionReportDates.end &&
+      commissionReportDates.start <= commissionReportDates.end
+    ) {
+      void ensureDateRangeLoaded(
+        commissionReportDates.start,
+        commissionReportDates.end,
+      );
+    }
+  }, [
+    activeTab,
+    commissionReportDates.end,
+    commissionReportDates.start,
+    dateFrom,
+    dateTo,
+    ensureDateRangeLoaded,
+    hydrated,
+  ]);
+
   useEffect(() => {
     if (activeTab !== "reports") return;
     let cancelled = false;

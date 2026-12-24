@@ -216,10 +216,130 @@ export async function loadCustomerAnalyticsTransactions(
   }));
 }
 
+type TransactionRow = {
+  id: string;
+  data: unknown;
+  session_id?: string | null;
+  created_at?: string;
+  updated_at?: string | null;
+};
+
+async function fetchFilteredTransactionRows(
+  userId: string,
+  filter: { sessionDate?: string; startDate?: string; endDate?: string },
+): Promise<TransactionRow[]> {
+  const withEditTime = await fetchAllRows((from, to) => {
+    let query = supabase
+      .from("transactions")
+      .select("id, data, session_id, created_at, updated_at")
+      .eq("user_id", userId);
+    if (filter.sessionDate) query = query.eq("session_id", filter.sessionDate);
+    if (filter.startDate) query = query.gte("session_id", filter.startDate);
+    if (filter.endDate) query = query.lte("session_id", filter.endDate);
+    return query
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true })
+      .range(from, to);
+  });
+  const result = isMissingSchemaColumn(withEditTime.error)
+    ? await fetchAllRows((from, to) => {
+        let query = supabase
+          .from("transactions")
+          .select("id, data, session_id, created_at")
+          .eq("user_id", userId);
+        if (filter.sessionDate) {
+          query = query.eq("session_id", filter.sessionDate);
+        }
+        if (filter.startDate) query = query.gte("session_id", filter.startDate);
+        if (filter.endDate) query = query.lte("session_id", filter.endDate);
+        return query
+          .order("created_at", { ascending: true })
+          .order("id", { ascending: true })
+          .range(from, to);
+      })
+    : withEditTime;
+
+  throwOnError(result.error);
+  return (result.data ?? []) as TransactionRow[];
+}
+
+function hydrateTransactionRows(
+  userId: string,
+  transactionRows: TransactionRow[],
+  accounts?: LedgerData["accounts"],
+): LedgerTransaction[] {
+  const normalized = normalizeLedger({
+    accounts,
+    transactions: transactionRows.map((record) => record.data),
+  });
+  const rowsById = new Map<string, TransactionRow>();
+  for (const row of transactionRows) {
+    rowsById.set(row.id, row);
+    if (
+      row.data &&
+      typeof row.data === "object" &&
+      "id" in row.data &&
+      typeof row.data.id === "string"
+    ) {
+      rowsById.set(row.data.id, row);
+    }
+  }
+  return normalized.transactions.map((transaction) => {
+    const stored = rowsById.get(transaction.id);
+    const data =
+      stored?.data && typeof stored.data === "object"
+        ? (stored.data as Partial<
+            LedgerTransaction & {
+              createdAt?: string;
+              recorded_at?: string;
+              timestamp?: string;
+            }
+          >)
+        : {};
+    return {
+      ...transaction,
+      user_id: userId,
+      session_id: stored?.session_id ?? data.session_id ?? transaction.date,
+      created_at: validTimestamp(
+        stored?.created_at,
+        data.created_at,
+        data.createdAt,
+        data.recorded_at,
+        data.timestamp,
+        transaction.created_at,
+      ),
+      updated_at:
+        validTimestamp(stored?.updated_at, data.updated_at, transaction.updated_at) ??
+        null,
+    };
+  });
+}
+
+export async function loadSessionTransactions(
+  user: User,
+  sessionDate: string,
+): Promise<LedgerTransaction[]> {
+  const rows = await fetchFilteredTransactionRows(user.id, { sessionDate });
+  return hydrateTransactionRows(user.id, rows);
+}
+
+export async function loadTransactionsByDateRange(
+  user: User,
+  startDate: string,
+  endDate: string,
+): Promise<LedgerTransaction[]> {
+  const rows = await fetchFilteredTransactionRows(user.id, {
+    startDate,
+    endDate,
+  });
+  return hydrateTransactionRows(user.id, rows);
+}
+
 export async function loadLedgerSnapshot(
   user: User,
+  sessionDate: string,
 ): Promise<LedgerSnapshot> {
-  const [wallets, sessions, transactionsWithEditTime] = await Promise.all([
+  const [wallets, sessions, transactionRows] = await Promise.all([
     fetchAllRows((from, to) =>
       supabase
         .from("wallets")
@@ -236,31 +356,11 @@ export async function loadLedgerSnapshot(
         .order("id", { ascending: true })
         .range(from, to),
     ),
-    fetchAllRows((from, to) =>
-      supabase
-        .from("transactions")
-        .select("id, data, session_id, created_at, updated_at")
-        .eq("user_id", user.id)
-        .order("created_at", { ascending: true })
-        .order("id", { ascending: true })
-        .range(from, to),
-    ),
+    fetchFilteredTransactionRows(user.id, { sessionDate }),
   ]);
-  const transactions = isMissingSchemaColumn(transactionsWithEditTime.error)
-    ? await fetchAllRows((from, to) =>
-        supabase
-          .from("transactions")
-          .select("id, data, session_id, created_at")
-          .eq("user_id", user.id)
-          .order("created_at", { ascending: true })
-          .order("id", { ascending: true })
-          .range(from, to),
-      )
-    : transactionsWithEditTime;
 
   throwOnError(wallets.error);
   throwOnError(sessions.error);
-  throwOnError(transactions.error);
 
   const customersWithFavorite = await fetchAllRows((from, to) =>
     supabase
@@ -290,56 +390,13 @@ export async function loadLedgerSnapshot(
   const savedLedger = normalizeLedger({
     accounts: (wallets.data ?? []).map((record) => record.data),
     sessions: (sessions.data ?? []).map((record) => record.data),
-    transactions: (transactions.data ?? []).map((record) => record.data),
+    transactions: [],
   });
-  const transactionRows = (transactions.data ?? []) as Array<{
-    id: string;
-    data: unknown;
-    session_id?: string | null;
-    created_at?: string;
-    updated_at?: string | null;
-  }>;
-  const transactionRowsById = new Map<string, (typeof transactionRows)[number]>();
-  for (const row of transactionRows) {
-    transactionRowsById.set(row.id, row);
-    if (
-      row.data &&
-      typeof row.data === "object" &&
-      "id" in row.data &&
-      typeof row.data.id === "string"
-    ) {
-      transactionRowsById.set(row.data.id, row);
-    }
-  }
-  savedLedger.transactions = savedLedger.transactions.map((transaction) => {
-    const stored = transactionRowsById.get(transaction.id);
-    const data =
-      stored?.data && typeof stored.data === "object"
-        ? (stored.data as Partial<
-            LedgerTransaction & {
-              createdAt?: string;
-              recorded_at?: string;
-              timestamp?: string;
-            }
-          >)
-        : {};
-    return {
-      ...transaction,
-      user_id: user.id,
-      session_id: stored?.session_id ?? data.session_id ?? transaction.date,
-      created_at: validTimestamp(
-        stored?.created_at,
-        data.created_at,
-        data.createdAt,
-        data.recorded_at,
-        data.timestamp,
-        transaction.created_at,
-      ),
-      updated_at:
-        validTimestamp(stored?.updated_at, data.updated_at, transaction.updated_at) ??
-        null,
-    };
-  });
+  savedLedger.transactions = hydrateTransactionRows(
+    user.id,
+    transactionRows,
+    savedLedger.accounts,
+  );
   const customerDirectory = customerRows
     .map((record) =>
       parseCustomer(
@@ -384,6 +441,7 @@ function applicationRecordId(table: LedgerTable, data: unknown): string {
 async function loadRowsForMutation(
   table: LedgerTable,
   userId: string,
+  transactionSessionIds?: string[],
 ): Promise<{
   rows: DataRow[];
   hasFavoriteColumn: boolean;
@@ -423,15 +481,19 @@ async function loadRowsForMutation(
   }
 
   if (table === "transactions") {
-    const withMetadata = await fetchAllRows((from, to) =>
-      supabase
+    const withMetadata = await fetchAllRows((from, to) => {
+      let query = supabase
         .from(table)
         .select("id, data, session_id, created_at, updated_at")
-        .eq("user_id", userId)
+        .eq("user_id", userId);
+      if (transactionSessionIds && transactionSessionIds.length > 0) {
+        query = query.in("session_id", transactionSessionIds);
+      }
+      return query
         .order("created_at", { ascending: true })
         .order("id", { ascending: true })
-        .range(from, to),
-    );
+        .range(from, to);
+    });
     if (!isMissingSchemaColumn(withMetadata.error)) {
       throwOnError(withMetadata.error);
       return {
@@ -440,15 +502,19 @@ async function loadRowsForMutation(
         hasUpdatedAtColumn: true,
       };
     }
-    const withoutUpdatedAt = await fetchAllRows((from, to) =>
-      supabase
+    const withoutUpdatedAt = await fetchAllRows((from, to) => {
+      let query = supabase
         .from(table)
         .select("id, data, session_id, created_at")
-        .eq("user_id", userId)
+        .eq("user_id", userId);
+      if (transactionSessionIds && transactionSessionIds.length > 0) {
+        query = query.in("session_id", transactionSessionIds);
+      }
+      return query
         .order("created_at", { ascending: true })
         .order("id", { ascending: true })
-        .range(from, to),
-    );
+        .range(from, to);
+    });
     throwOnError(withoutUpdatedAt.error);
     return {
       rows: (withoutUpdatedAt.data ?? []) as DataRow[],
@@ -495,8 +561,25 @@ async function applyTableChanges(
   }
   if (!changedIds.size) return;
 
+  const transactionSessionIds =
+    table === "transactions"
+      ? Array.from(
+          new Set(
+            [...changedIds]
+              .map((id) => {
+                const entry = afterById.get(id) ?? beforeById.get(id);
+                const tx = entry?.data as Partial<LedgerTransaction> | undefined;
+                return tx?.session_id ?? tx?.date ?? null;
+              })
+              .filter(
+                (sid): sid is string => typeof sid === "string" && sid.length > 0,
+              ),
+          ),
+        )
+      : undefined;
+
   const { rows, hasFavoriteColumn, hasUpdatedAtColumn } =
-    await loadRowsForMutation(table, userId);
+    await loadRowsForMutation(table, userId, transactionSessionIds);
   const remoteById = new Map(
     rows.map((row) => [applicationRecordId(table, row.data), row]),
   );
