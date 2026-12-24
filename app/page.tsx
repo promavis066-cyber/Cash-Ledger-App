@@ -764,9 +764,10 @@ function LedgerDashboard({
   const [loadError, setLoadError] = useState("");
   const [isSaving, setIsSaving] = useState(false);
   const [transactionSubmitting, setTransactionSubmitting] = useState(false);
-  const [transactionCooldown, setTransactionCooldown] = useState(false);
-  const transactionSubmissionLockRef = useRef(false);
-  const transactionCooldownTimerRef = useRef<number | null>(null);
+  const isSubmittingRef = useRef(false);
+  const isPersistingRef = useRef(false);
+  const [transactionToDelete, setTransactionToDelete] =
+    useState<LedgerTransaction | null>(null);
   const [messageTone, setMessageTone] = useState<"success" | "error">(
     "success",
   );
@@ -856,15 +857,6 @@ function LedgerDashboard({
   const [commissionReportTo, setCommissionReportTo] = useState(today);
   const [message, setMessage] = useState("");
   const [isOnline, setIsOnline] = useState(true);
-
-  useEffect(
-    () => () => {
-      if (transactionCooldownTimerRef.current !== null) {
-        window.clearTimeout(transactionCooldownTimerRef.current);
-      }
-    },
-    [],
-  );
 
   useEffect(() => {
     if (!("serviceWorker" in navigator)) return;
@@ -1530,7 +1522,8 @@ function LedgerDashboard({
       notify("Offline — Internet connection required to use the ledger.");
       return false;
     }
-    if (isSaving) return false;
+    if (isPersistingRef.current || isSaving) return false;
+    isPersistingRef.current = true;
     setIsSaving(true);
     try {
       await commitLedgerChanges(
@@ -1553,6 +1546,7 @@ function LedgerDashboard({
       );
       return false;
     } finally {
+      isPersistingRef.current = false;
       setIsSaving(false);
     }
   }
@@ -2021,26 +2015,11 @@ function LedgerDashboard({
 
   async function addTransaction(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (
-      transactionSubmissionLockRef.current ||
-      transactionSubmitting ||
-      transactionCooldown ||
-      isSaving
-    )
-      return;
-    transactionSubmissionLockRef.current = true;
+    if (isSubmittingRef.current) return;
+    isSubmittingRef.current = true;
     setTransactionSubmitting(true);
-    let saved = false;
     try {
-      saved = await submitTransaction(event);
-      if (saved) {
-        setTransactionCooldown(true);
-        transactionCooldownTimerRef.current = window.setTimeout(() => {
-          transactionSubmissionLockRef.current = false;
-          transactionCooldownTimerRef.current = null;
-          setTransactionCooldown(false);
-        }, 10_000);
-      }
+      await submitTransaction(event);
     } catch (error) {
       console.error("Could not save the transaction to Supabase.", error);
       notify(
@@ -2050,8 +2029,8 @@ function LedgerDashboard({
         "error",
       );
     } finally {
+      isSubmittingRef.current = false;
       setTransactionSubmitting(false);
-      if (!saved) transactionSubmissionLockRef.current = false;
     }
   }
 
@@ -2240,7 +2219,10 @@ function LedgerDashboard({
                 }
               : item,
           )
-        : [transaction, ...ledger.transactions],
+        : [
+            transaction,
+            ...ledger.transactions.filter((item) => item.id !== transaction.id),
+          ],
     };
     const nextCustomers = rememberCustomer(
       transaction.customer,
@@ -2292,16 +2274,23 @@ function LedgerDashboard({
     );
   }
 
-  async function removeTransaction(id: string) {
+  async function removeTransaction(id: string): Promise<boolean> {
     const nextLedger = {
       ...ledger,
       transactions: ledger.transactions.filter(
         (transaction) => transaction.id !== id,
       ),
     };
-    if (!(await persistChanges(nextLedger))) return;
+    if (!(await persistChanges(nextLedger))) return false;
     if (editingTransactionId === id) setEditingTransactionId(null);
     notify("Transaction removed.");
+    return true;
+  }
+
+  async function confirmDeleteTransaction() {
+    if (!transactionToDelete) return;
+    const deleted = await removeTransaction(transactionToDelete.id);
+    if (deleted) setTransactionToDelete(null);
   }
 
   async function submitAccount(event: FormEvent<HTMLFormElement>) {
@@ -3805,28 +3794,23 @@ function LedgerDashboard({
                       transferAccountError ||
                       !isOnline ||
                       isSaving ||
-                      transactionSubmitting ||
-                      transactionCooldown
+                      transactionSubmitting
                     }
                     type="submit"
                     className="flex h-9 items-center justify-center gap-2 rounded-[7px] bg-[#c6f36b] px-4 text-[10px] font-semibold text-[#244330] transition hover:bg-[#b5e659] disabled:cursor-not-allowed disabled:opacity-45"
                   >
                     {transactionSubmitting ? (
                       <Loader2 size={14} className="animate-spin" />
-                    ) : transactionCooldown ? (
-                      <Check size={14} />
                     ) : editingTransactionId ? (
                       <Check size={14} />
                     ) : (
                       <Plus size={14} />
                     )}
                     {transactionSubmitting
-                      ? "Saving to cloud..."
-                      : transactionCooldown
-                        ? "Saved — wait 10s"
-                        : editingTransactionId
-                          ? "Save changes"
-                          : "Add transaction"}
+                      ? "Saving..."
+                      : editingTransactionId
+                        ? "Save changes"
+                        : "Add transaction"}
                   </button>
                   {editingTransactionId && (
                     <button
@@ -4031,7 +4015,7 @@ function LedgerDashboard({
                               <Pencil size={13} />
                             </button>
                             <button
-                              onClick={() => removeTransaction(transaction.id)}
+                              onClick={() => setTransactionToDelete(transaction)}
                               disabled={!isOnline || isSaving}
                               aria-label={`Delete ${kindLabel(transaction.kind)} transaction`}
                               className="grid size-7 place-items-center rounded-[6px] text-[#a36e5a] hover:bg-[#fff0e9]"
@@ -5310,7 +5294,7 @@ function LedgerDashboard({
                                 </button>
                                 <button
                                   onClick={() =>
-                                    removeTransaction(transaction.id)
+                                    setTransactionToDelete(transaction)
                                   }
                                   disabled={!isOnline || isSaving}
                                   aria-label={`Remove ${kindLabel(transaction.kind)} transaction`}
@@ -6199,6 +6183,101 @@ function LedgerDashboard({
                 </div>
               </form>
             )}
+          </div>
+        </div>
+      )}
+
+      {transactionToDelete && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-[#10231c]/45 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !isSaving) {
+              setTransactionToDelete(null);
+            }
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-transaction-dialog-title"
+            className="dialog-safe-area fade-up relative z-[51] w-full max-w-[420px] rounded-t-[12px] border border-[#e4e8e3] bg-white p-5 shadow-[0_18px_70px_rgba(12,35,23,0.2)] sm:rounded-[12px] sm:p-6"
+          >
+            <div className="mb-3 flex items-start justify-between gap-3">
+              <div>
+                <p className="mb-1 text-[9px] font-semibold uppercase tracking-[1.6px] text-[#a85645]">
+                  Confirm deletion
+                </p>
+                <h2
+                  id="delete-transaction-dialog-title"
+                  className="m-0 text-[16px] font-semibold tracking-[-0.3px] text-[#172a21]"
+                >
+                  Delete transaction
+                </h2>
+              </div>
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => setTransactionToDelete(null)}
+                aria-label="Close delete confirmation"
+                className="grid size-7 place-items-center rounded-[6px] text-[#7c877f] hover:bg-[#f2f5f1] disabled:opacity-45"
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <p className="m-0 text-[11px] leading-relaxed text-[#5c6a61]">
+              Delete this transaction? This action cannot be undone.
+            </p>
+            <div className="mt-3.5 rounded-[8px] border border-[#edf0ec] bg-[#fafbf9] p-3 text-[10px]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-[#34443b]">
+                  {kindLabel(transactionToDelete.kind)}
+                </span>
+                <span className="text-[9px] text-[#87928a]">
+                  {transactionToDelete.date} · {transactionToDelete.time}
+                </span>
+              </div>
+              <p className="mb-0 mt-1.5 text-[#5b6960]">
+                Customer:{" "}
+                <span className="font-medium text-[#2c3b32]">
+                  {transactionToDelete.customer ||
+                    (transactionToDelete.kind === "EXPENSE"
+                      ? "Expense"
+                      : "Walk-in")}
+                </span>
+                {transactionToDelete.phone
+                  ? ` (${transactionToDelete.phone})`
+                  : ""}
+              </p>
+              <p className="mb-0 mt-1 text-[#5b6960]">
+                Amount:{" "}
+                <span className="number-font font-semibold text-[#1e3127]">
+                  {formatMMK(transactionToDelete.amount)} MMK
+                </span>
+              </p>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => setTransactionToDelete(null)}
+                className="h-9 rounded-[7px] border border-[#e3e8e2] px-3.5 text-[10px] font-medium text-[#6d7971] hover:bg-[#f6f8f5] disabled:opacity-45"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!isOnline || isSaving}
+                onClick={() => void confirmDeleteTransaction()}
+                className="flex h-9 items-center gap-1.5 rounded-[7px] bg-[#b84a39] px-4 text-[10px] font-semibold text-white hover:bg-[#a13d2e] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                {isSaving ? (
+                  <Loader2 size={13} className="animate-spin" />
+                ) : (
+                  <Trash2 size={13} />
+                )}
+                {isSaving ? "Deleting..." : "Delete"}
+              </button>
+            </div>
           </div>
         </div>
       )}
