@@ -292,9 +292,15 @@ export function normalizeLedger(value: unknown): LedgerData {
   };
 }
 
+export function roundCurrency(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const rounded = Math.round(value * 100) / 100;
+  return Object.is(rounded, -0) || Math.abs(rounded) < 0.01 ? 0 : rounded;
+}
+
 export function formatMMK(amount: number): string {
-  return new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 }).format(
-    amount,
+  return new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(
+    roundCurrency(amount),
   );
 }
 
@@ -364,10 +370,15 @@ export function computeAccountBalances(
       accountList.find((account) => account.id === walletCommissionAccountId)
         ?.kind !== "cash"
     ) {
-      balances[walletCommissionAccountId] += Number(
-        transaction.walletCommission || 0,
+      balances[walletCommissionAccountId] = roundCurrency(
+        balances[walletCommissionAccountId] +
+          roundCurrency(Number(transaction.walletCommission || 0)),
       );
     }
+  }
+
+  for (const id of Object.keys(balances)) {
+    balances[id] = roundCurrency(balances[id]);
   }
 
   return balances;
@@ -391,5 +402,7 @@ export function accountDifference(
   systemClosing: number,
   groundClosing: number | null | undefined,
 ): number | null {
-  return groundClosing == null ? null : groundClosing - systemClosing;
+  if (groundClosing == null) return null;
+  const difference = Math.round((groundClosing - systemClosing) * 100) / 100;
+  return Math.abs(difference) < 0.01 ? 0 : difference;
 }

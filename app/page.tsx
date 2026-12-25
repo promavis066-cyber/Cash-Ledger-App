@@ -53,6 +53,7 @@ import {
   kindLabel,
   LedgerData,
   LedgerTransaction,
+  roundCurrency,
   TransactionKind,
   AccountDefinition,
   AccountId,
@@ -816,7 +817,7 @@ function LedgerDashboard({
   const [commissionInput, setCommissionInput] = useState("");
   const [walletCommissionEnabled, setWalletCommissionEnabled] =
     useState(false);
-  const [walletCommissionInput, setWalletCommissionInput] = useState("0");
+  const [walletCommissionInput, setWalletCommissionInput] = useState("");
   const [customerInput, setCustomerInput] = useState("");
   const [phoneInput, setPhoneInput] = useState("");
   const [customerDirectory, setCustomerDirectory] = useState<
@@ -1094,11 +1095,12 @@ function LedgerDashboard({
     (total, transaction) => total + totalCommission(transaction),
     0,
   );
-  const systemClosing =
+  const systemClosing = roundCurrency(
     todaySession?.activeAccountIds.reduce(
       (total, id) => total + (accountBalances[id] ?? 0),
       0,
-    ) ?? 0;
+    ) ?? 0,
+  );
   const commissions = todayTransactions.reduce(
     (total, transaction) => total + totalCommission(transaction),
     0,
@@ -1123,11 +1125,14 @@ function LedgerDashboard({
   const closingWalletTotal = Object.entries(closingGroundBalances)
     .filter(([accountId]) => accountId !== "cash-drawer")
     .reduce((total, [, amount]) => total + Number(amount ?? 0), 0);
-  const totalClosingBalance = closingCashTotal + closingWalletTotal;
+  const totalClosingBalance = roundCurrency(closingCashTotal + closingWalletTotal);
   const sessionClosingDifference =
     todaySession?.closingBalance == null
       ? null
-      : totalClosingBalance - Number(todaySession.closingBalance ?? 0);
+      : accountDifference(
+          Number(todaySession.closingBalance ?? 0),
+          totalClosingBalance,
+        );
   const closingCommissionBreakdown = Array.from(
     todayTransactions.reduce((map, transaction) => {
       for (const contribution of commissionContributions(transaction)) {
@@ -1180,7 +1185,7 @@ function LedgerDashboard({
   const closingDifference =
     todaySession?.closingBalance == null
       ? null
-      : todaySession.closingBalance - systemClosing;
+      : accountDifference(systemClosing, todaySession.closingBalance);
   const reportDailyRows = useMemo(
     () =>
       reportSessions.flatMap((session) => {
@@ -1978,21 +1983,22 @@ function LedgerDashboard({
     const groundClosing = Object.fromEntries(
       todayActiveAccounts.map((account) => [
         account.id,
-        parseCurrencyInput(closingAmounts[account.id] ?? ""),
+        roundCurrency(parseCurrencyInput(closingAmounts[account.id] ?? "")),
       ]),
     );
     if (
       todayActiveAccounts.some(
         (account) =>
           !Number.isFinite(groundClosing[account.id]) ||
-          !Number.isInteger(groundClosing[account.id]) ||
           groundClosing[account.id] < 0,
       )
     )
       return;
-    const totalGround = Object.values(groundClosing).reduce(
-      (total, amount) => total + Number(amount),
-      0,
+    const totalGround = roundCurrency(
+      Object.values(groundClosing).reduce(
+        (total, amount) => total + Number(amount),
+        0,
+      ),
     );
     const nextLedger = {
       ...ledger,
@@ -2050,7 +2056,7 @@ function LedgerDashboard({
     const walletCommission =
       walletCommissionEnabled &&
       (transactionKind === "CASH_IN" || transactionKind === "CASH_OUT")
-        ? parseCurrencyInput(walletCommissionInput)
+        ? roundCurrency(Number(parseCurrencyInput(walletCommissionInput)) || 0)
         : 0;
     if (!isOpen) {
       notify("Open or unlock this session before recording transactions.");
@@ -2233,7 +2239,7 @@ function LedgerDashboard({
     setAmountInput("");
     setCommissionInput("");
     setWalletCommissionEnabled(false);
-    setWalletCommissionInput("0");
+    setWalletCommissionInput("");
     setCustomerInput("");
     setPhoneInput("");
     setNoteInput("");
@@ -2245,10 +2251,13 @@ function LedgerDashboard({
     setTransactionKind(transaction.kind);
     setAmountInput(formatCurrencyInputValue(String(transaction.amount)));
     setCommissionInput(formatCurrencyInputValue(String(transaction.commission)));
+    const existingWalletCommission = Number(transaction.walletCommission || 0);
     setWalletCommissionInput(
-      formatCurrencyInputValue(String(transaction.walletCommission || 0)),
+      existingWalletCommission > 0
+        ? formatCurrencyInputValue(String(existingWalletCommission))
+        : "",
     );
-    setWalletCommissionEnabled(Number(transaction.walletCommission || 0) > 0);
+    setWalletCommissionEnabled(existingWalletCommission > 0);
     setCommissionDestinationId(
       transaction.commissionAccountId ?? "cash-drawer",
     );
@@ -3565,7 +3574,7 @@ function LedgerDashboard({
                           onClick={() => {
                             const enabled = !walletCommissionEnabled;
                             setWalletCommissionEnabled(enabled);
-                            if (!enabled) setWalletCommissionInput("0");
+                            if (!enabled) setWalletCommissionInput("");
                           }}
                           className="flex items-center gap-2 text-left text-[9px] font-medium text-[#68766d]"
                         >
@@ -3604,12 +3613,25 @@ function LedgerDashboard({
                                   type="text"
                                   placeholder="0"
                                   value={walletCommissionInput}
+                                  onFocus={(event) => {
+                                    if (event.currentTarget.value === "0") {
+                                      setWalletCommissionInput("");
+                                    }
+                                  }}
                                   onChange={(event) =>
                                     updateCurrencyInput(
                                       event.currentTarget,
                                       setWalletCommissionInput,
                                     )
                                   }
+                                  onBlur={(event) => {
+                                    if (
+                                      event.currentTarget.value.trim() === "0" ||
+                                      event.currentTarget.value.trim() === "."
+                                    ) {
+                                      setWalletCommissionInput("");
+                                    }
+                                  }}
                                 />
                               </span>
                             </label>
@@ -3820,7 +3842,7 @@ function LedgerDashboard({
                         setAmountInput("");
                         setCommissionInput("");
                         setWalletCommissionEnabled(false);
-                        setWalletCommissionInput("0");
+                        setWalletCommissionInput("");
                         setCustomerInput("");
                         setPhoneInput("");
                         setNoteInput("");
@@ -6094,7 +6116,7 @@ function LedgerDashboard({
                       (system === 0 ? "0" : "");
                     const parsedGround = parseCurrencyInput(ground);
                     const difference =
-                      ground === "" ? null : parsedGround - system;
+                      ground === "" ? null : accountDifference(system, parsedGround);
                     return (
                       <div
                         key={account.id}
@@ -6112,7 +6134,7 @@ function LedgerDashboard({
                           Ground balance · MMK
                           <span className="input-wrap">
                             <input
-                              inputMode="numeric"
+                              inputMode="decimal"
                               type="text"
                               id={`closing-balance-${account.id}`}
                               placeholder={system === 0 ? "0" : "Enter actual balance"}
