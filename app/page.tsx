@@ -279,7 +279,7 @@ function AuditTimelineMarker({
 }: {
   checkpoint: AuditCheckpoint;
 }) {
-  const balanced = checkpoint.variance === 0;
+  const balanced = Math.abs(checkpoint.variance) < 0.01;
   const time = new Intl.DateTimeFormat("en-US", {
     hour: "2-digit",
     minute: "2-digit",
@@ -336,7 +336,7 @@ function formatCurrencyInputValue(value: string) {
   const fractionPart =
     decimalIndex < 0
       ? ""
-      : `.${sanitized.slice(decimalIndex + 1).replace(/\./g, "")}`;
+      : `.${sanitized.slice(decimalIndex + 1).replace(/\./g, "").slice(0, 2)}`;
   return `${integerPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",")}${fractionPart}`;
 }
 
@@ -349,7 +349,7 @@ function parseCurrencyInput(value: string) {
       : `${sanitized.slice(0, decimalIndex + 1)}${sanitized
           .slice(decimalIndex + 1)
           .replace(/\./g, "")}`;
-  return Number(normalized && normalized !== "." ? normalized : 0);
+  return roundCurrency(Number(normalized && normalized !== "." ? normalized : 0));
 }
 
 function inputCaretAfterDigits(value: string, digitCount: number) {
@@ -764,8 +764,10 @@ function LedgerDashboard({
   const [hydrated, setHydrated] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [isSaving, setIsSaving] = useState(false);
+  const [sessionSubmitting, setSessionSubmitting] = useState(false);
   const [transactionSubmitting, setTransactionSubmitting] = useState(false);
   const isSubmittingRef = useRef(false);
+  const isSessionSubmittingRef = useRef(false);
   const isPersistingRef = useRef(false);
   const [transactionToDelete, setTransactionToDelete] =
     useState<LedgerTransaction | null>(null);
@@ -1074,26 +1076,37 @@ function LedgerDashboard({
     todaySession?.activeAccountIds ?? [],
   );
   const auditExpectedCash = accountBalances["cash-drawer"] ?? 0;
-  const auditCountedCash = auditStackAmounts.reduce(
-    (total, amount) => total + parseCurrencyInput(amount),
-    0,
+  const auditCountedCash = roundCurrency(
+    auditStackAmounts.reduce(
+      (total, amount) => total + parseCurrencyInput(amount),
+      0,
+    ),
   );
-  const auditDifference = auditCountedCash - auditExpectedCash;
+  const auditDifference =
+    accountDifference(auditExpectedCash, auditCountedCash) ?? 0;
   const hasAuditStackAmount = auditStackAmounts.some(
     (amount) => amount.trim() !== "",
   );
-  const auditStacksAreValid = auditStackAmounts.every(
-    (amount) =>
-      !amount.trim() || Number.isSafeInteger(parseCurrencyInput(amount)),
+  const auditStacksAreValid = auditStackAmounts.every((amount) => {
+    const trimmed = amount.trim();
+    if (!trimmed) return true;
+    const parsed = parseCurrencyInput(trimmed);
+    return Number.isFinite(parsed) && parsed >= 0;
+  });
+  const openingBalance = roundCurrency(openingBalances["cash-drawer"] ?? 0);
+  const digitalOpeningBalance = roundCurrency(
+    Object.entries(openingBalances)
+      .filter(([accountId]) => accountId !== "cash-drawer")
+      .reduce((total, [, amount]) => total + Number(amount || 0), 0),
   );
-  const openingBalance = openingBalances["cash-drawer"] ?? 0;
-  const digitalOpeningBalance = Object.entries(openingBalances)
-    .filter(([accountId]) => accountId !== "cash-drawer")
-    .reduce((total, [, amount]) => total + Number(amount || 0), 0);
-  const totalOpeningBalance = openingBalance + digitalOpeningBalance;
-  const todayCommission = todayTransactions.reduce(
-    (total, transaction) => total + totalCommission(transaction),
-    0,
+  const totalOpeningBalance = roundCurrency(
+    openingBalance + digitalOpeningBalance,
+  );
+  const todayCommission = roundCurrency(
+    todayTransactions.reduce(
+      (total, transaction) => total + totalCommission(transaction),
+      0,
+    ),
   );
   const systemClosing = roundCurrency(
     todaySession?.activeAccountIds.reduce(
@@ -1101,19 +1114,27 @@ function LedgerDashboard({
       0,
     ) ?? 0,
   );
-  const commissions = todayTransactions.reduce(
-    (total, transaction) => total + totalCommission(transaction),
-    0,
+  const commissions = roundCurrency(
+    todayTransactions.reduce(
+      (total, transaction) => total + totalCommission(transaction),
+      0,
+    ),
   );
-  const cashInTotal = todayTransactions
-    .filter((transaction) => transaction.kind === "CASH_IN")
-    .reduce((total, transaction) => total + transaction.amount, 0);
-  const cashOutTotal = todayTransactions
-    .filter((transaction) => transaction.kind === "CASH_OUT")
-    .reduce((total, transaction) => total + transaction.amount, 0);
-  const expenseTotal = todayTransactions
-    .filter((transaction) => transaction.kind === "EXPENSE")
-    .reduce((total, transaction) => total + transaction.amount, 0);
+  const cashInTotal = roundCurrency(
+    todayTransactions
+      .filter((transaction) => transaction.kind === "CASH_IN")
+      .reduce((total, transaction) => total + transaction.amount, 0),
+  );
+  const cashOutTotal = roundCurrency(
+    todayTransactions
+      .filter((transaction) => transaction.kind === "CASH_OUT")
+      .reduce((total, transaction) => total + transaction.amount, 0),
+  );
+  const expenseTotal = roundCurrency(
+    todayTransactions
+      .filter((transaction) => transaction.kind === "EXPENSE")
+      .reduce((total, transaction) => total + transaction.amount, 0),
+  );
   const balances = accountBalances;
   const isUnlocked = unlockedDate === activeDate;
   const isOpen = Boolean(
@@ -1825,30 +1846,36 @@ function LedgerDashboard({
     );
     if (
       !enteredAmounts.length ||
-      enteredAmounts.some(
-        (amount) =>
-          !/^\d[\d,]*$/.test(amount.trim()) ||
-          !Number.isSafeInteger(parseCurrencyInput(amount)),
-      )
+      enteredAmounts.some((amount) => {
+        const parsed = parseCurrencyInput(amount);
+        return (
+          !/^\d[\d,]*(?:\.\d{0,2})?$|^\.\d{1,2}$/.test(amount.trim()) ||
+          !Number.isFinite(parsed) ||
+          parsed < 0
+        );
+      })
     ) {
-      notify("Enter whole, non-negative amounts for at least one cash stack.", "error");
+      notify("Enter valid, non-negative amounts for at least one cash stack.", "error");
       return;
     }
 
     const stackAmounts = enteredAmounts.map(parseCurrencyInput);
-    const countedCash = stackAmounts.reduce((total, amount) => total + amount, 0);
-    if (!Number.isSafeInteger(countedCash)) {
+    const countedCash = roundCurrency(
+      stackAmounts.reduce((total, amount) => total + amount, 0),
+    );
+    if (!Number.isFinite(countedCash)) {
       notify("The total counted cash is too large to record safely.", "error");
       return;
     }
 
     const timestamp = new Date().toISOString();
+    const variance = accountDifference(auditExpectedCash, countedCash) ?? 0;
     const checkpoint: AuditCheckpoint = {
       id: crypto.randomUUID(),
       timestamp,
       expectedCash: auditExpectedCash,
       countedCash,
-      variance: countedCash - auditExpectedCash,
+      variance,
       stackAmounts,
       afterTransactionId:
         todayTransactions[todayTransactions.length - 1]?.id ?? null,
@@ -1922,101 +1949,134 @@ function LedgerDashboard({
 
   async function openSession(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const isUpdatingOpening = Boolean(todaySession);
-    const selectedAccounts = (todaySession ? ledger.accounts : accounts).filter(
-      (account) => openingAccountIds.includes(account.id),
-    );
-    if (!selectedAccounts.length) {
-      notify("Select at least one account for today’s session.");
-      return;
+    if (isSessionSubmittingRef.current) return;
+    isSessionSubmittingRef.current = true;
+    setSessionSubmitting(true);
+    try {
+      const isUpdatingOpening = Boolean(todaySession);
+      const selectedAccounts = (todaySession ? ledger.accounts : accounts).filter(
+        (account) => openingAccountIds.includes(account.id),
+      );
+      if (!selectedAccounts.length) {
+        notify("Select at least one account for today’s session.", "error");
+        return;
+      }
+      const opening = Object.fromEntries(
+        selectedAccounts.map((account) => [
+          account.id,
+          roundCurrency(parseCurrencyInput(openingAmounts[account.id] ?? "")),
+        ]),
+      );
+      if (
+        selectedAccounts.some(
+          (account) =>
+            !Number.isFinite(opening[account.id]) ||
+            opening[account.id] < 0,
+        )
+      ) {
+        notify("Opening balances must be valid, non-negative amounts.", "error");
+        return;
+      }
+      const newSession = {
+        date: activeDate,
+        activeAccountIds: selectedAccounts.map((account) => account.id),
+        accountBalances: {
+          opening,
+          groundClosing: Object.fromEntries(
+            selectedAccounts.map((account) => [account.id, null]),
+          ),
+        },
+        openingBalance: opening["cash-drawer"] ?? 0,
+        closingBalance: null,
+        openedAt: todaySession?.openedAt ?? new Date().toISOString(),
+        closedAt: null,
+      };
+      const nextLedger = {
+        ...ledger,
+        sessions: [
+          ...ledger.sessions.filter((session) => session.date !== activeDate),
+          newSession,
+        ],
+      };
+      if (!(await persistChanges(nextLedger))) return;
+      setModal(null);
+      notify(
+        isUpdatingOpening
+          ? "Opening balance updated successfully."
+          : "Morning session opened. Opening balance recorded.",
+      );
+    } catch (error) {
+      console.error("Failed to save opening balance.", error);
+      notify(
+        error instanceof Error
+          ? `Could not save opening balance: ${error.message}`
+          : "Could not save opening balance. Please try again.",
+        "error",
+      );
+    } finally {
+      isSessionSubmittingRef.current = false;
+      setSessionSubmitting(false);
     }
-    const opening = Object.fromEntries(
-      selectedAccounts.map((account) => [
-        account.id,
-        parseCurrencyInput(openingAmounts[account.id] ?? ""),
-      ]),
-    );
-    if (
-      selectedAccounts.some(
-        (account) =>
-          !Number.isFinite(opening[account.id]) ||
-          !Number.isInteger(opening[account.id]) ||
-          opening[account.id] < 0,
-      )
-    ) {
-      notify("Opening balances must be whole, non-negative amounts.");
-      return;
-    }
-    const newSession = {
-      date: activeDate,
-      activeAccountIds: selectedAccounts.map((account) => account.id),
-      accountBalances: {
-        opening,
-        groundClosing: Object.fromEntries(
-          selectedAccounts.map((account) => [account.id, null]),
-        ),
-      },
-      openingBalance: opening["cash-drawer"] ?? 0,
-      closingBalance: null,
-      openedAt: todaySession?.openedAt ?? new Date().toISOString(),
-      closedAt: null,
-    };
-    const nextLedger = {
-      ...ledger,
-      sessions: [
-        ...ledger.sessions.filter((session) => session.date !== activeDate),
-        newSession,
-      ],
-    };
-    if (!(await persistChanges(nextLedger))) return;
-    setModal(null);
-    notify(
-      isUpdatingOpening
-        ? "Opening balance updated successfully."
-        : "Morning session opened. Opening balance recorded.",
-    );
   }
 
   async function closeSession(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!todaySession || !isOpen) return;
-    const groundClosing = Object.fromEntries(
-      todayActiveAccounts.map((account) => [
-        account.id,
-        roundCurrency(parseCurrencyInput(closingAmounts[account.id] ?? "")),
-      ]),
-    );
-    if (
-      todayActiveAccounts.some(
-        (account) =>
-          !Number.isFinite(groundClosing[account.id]) ||
-          groundClosing[account.id] < 0,
-      )
-    )
-      return;
-    const totalGround = roundCurrency(
-      Object.values(groundClosing).reduce(
-        (total, amount) => total + Number(amount),
-        0,
-      ),
-    );
-    const nextLedger = {
-      ...ledger,
-      sessions: ledger.sessions.map((session) =>
-        session.date === activeDate
-          ? {
-              ...session,
-              accountBalances: { ...session.accountBalances, groundClosing },
-              closingBalance: totalGround,
-              closedAt: new Date().toISOString(),
-            }
-          : session,
-      ),
-    };
-    if (!(await persistChanges(nextLedger))) return;
-    setUnlockedDate(null);
-    setModal(null);
-    notify("Session closed. Reconciliation is ready.");
+    if (isSessionSubmittingRef.current) return;
+    isSessionSubmittingRef.current = true;
+    setSessionSubmitting(true);
+    try {
+      const groundClosing = Object.fromEntries(
+        todayActiveAccounts.map((account) => [
+          account.id,
+          roundCurrency(parseCurrencyInput(closingAmounts[account.id] ?? "")),
+        ]),
+      );
+      if (
+        todayActiveAccounts.some(
+          (account) =>
+            !Number.isFinite(groundClosing[account.id]) ||
+            groundClosing[account.id] < 0,
+        )
+      ) {
+        notify("Closing balances must be valid, non-negative amounts.", "error");
+        return;
+      }
+      const totalGround = roundCurrency(
+        Object.values(groundClosing).reduce(
+          (total, amount) => total + Number(amount),
+          0,
+        ),
+      );
+      const nextLedger = {
+        ...ledger,
+        sessions: ledger.sessions.map((session) =>
+          session.date === activeDate
+            ? {
+                ...session,
+                accountBalances: { ...session.accountBalances, groundClosing },
+                closingBalance: totalGround,
+                closedAt: new Date().toISOString(),
+              }
+            : session,
+        ),
+      };
+      if (!(await persistChanges(nextLedger))) return;
+      setUnlockedDate(null);
+      setModal(null);
+      notify("Session closed. Reconciliation is ready.");
+    } catch (error) {
+      console.error("Failed to save closing balance.", error);
+      notify(
+        error instanceof Error
+          ? `Could not save closing balance: ${error.message}`
+          : "Could not save closing balance. Please try again.",
+        "error",
+      );
+    } finally {
+      isSessionSubmittingRef.current = false;
+      setSessionSubmitting(false);
+    }
   }
 
   async function addTransaction(event: FormEvent<HTMLFormElement>) {
@@ -5498,17 +5558,16 @@ function LedgerDashboard({
                   </span>
                   <input
                     id={`audit-stack-${index}`}
-                    inputMode="numeric"
+                    inputMode="decimal"
                     type="text"
                     placeholder="Enter amount"
                     value={amount}
                     onChange={(event) => {
-                      const digits = event.currentTarget.value.replace(/\D/g, "");
-                      setAuditStackAmounts((current) =>
-                        current.map((stack, stackIndex) =>
-                          stackIndex === index
-                            ? formatCurrencyInputValue(digits)
-                            : stack,
+                      updateCurrencyInput(event.currentTarget, (formatted) =>
+                        setAuditStackAmounts((current) =>
+                          current.map((stack, stackIndex) =>
+                            stackIndex === index ? formatted : stack,
+                          ),
                         ),
                       );
                     }}
@@ -6041,7 +6100,7 @@ function LedgerDashboard({
                             Opening balance · MMK
                             <span className="input-wrap">
                               <input
-                                inputMode="numeric"
+                                inputMode="decimal"
                                 type="text"
                                 value={openingAmounts[account.id] ?? "0"}
                                 onFocus={(event) => {
@@ -6089,11 +6148,11 @@ function LedgerDashboard({
                   </button>
                   <button
                     type="submit"
-                    disabled={!isOnline || isSaving}
-                    className="flex h-9 items-center gap-1.5 rounded-[7px] bg-[#173c31] px-4 text-[10px] font-semibold text-white hover:bg-[#245745]"
+                    disabled={!isOnline || isSaving || sessionSubmitting}
+                    className="flex h-9 items-center gap-1.5 rounded-[7px] bg-[#173c31] px-4 text-[10px] font-semibold text-white hover:bg-[#245745] disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     <Check size={13} />
-                    Open session
+                    {sessionSubmitting ? "Saving..." : "Open session"}
                   </button>
                 </div>
               </form>
@@ -6196,11 +6255,11 @@ function LedgerDashboard({
                   </button>
                   <button
                     type="submit"
-                    disabled={!isOnline || isSaving}
-                    className="flex h-9 items-center gap-1.5 rounded-[7px] bg-[#173c31] px-4 text-[10px] font-semibold text-white hover:bg-[#245745]"
+                    disabled={!isOnline || isSaving || sessionSubmitting}
+                    className="flex h-9 items-center gap-1.5 rounded-[7px] bg-[#173c31] px-4 text-[10px] font-semibold text-white hover:bg-[#245745] disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     <Check size={13} />
-                    Close day
+                    {sessionSubmitting ? "Saving..." : "Close day"}
                   </button>
                 </div>
               </form>

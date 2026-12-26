@@ -335,7 +335,7 @@ export function computeSystemClosing(
     0,
   );
 
-  return openingBalance + cashIn - cashOut + commissions;
+  return roundCurrency(openingBalance + cashIn - cashOut + commissions);
 }
 
 export function computeAccountBalances(
